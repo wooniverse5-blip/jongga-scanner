@@ -1,7 +1,7 @@
 name: scan
 on:
   push:
-    paths: ['scanner.py']
+    paths: ['scanner.py', '.github/workflows/scan.yml']
   schedule:
     - cron: '43 7 * * 1-5'
     - cron: '23 9 * * 1-5'
@@ -17,9 +17,6 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -33,9 +30,17 @@ jobs:
           restore-keys: scan-
       - run: python scanner.py --check
       - run: python scanner.py --export site
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+  deploy:
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - run: sleep 20
       - id: deploy
         uses: actions/deploy-pages@v4
