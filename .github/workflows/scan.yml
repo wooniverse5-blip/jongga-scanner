@@ -1,0 +1,41 @@
+name: scan
+on:
+  push:
+    paths: ['scanner.py']
+  schedule:
+    - cron: '43 7 * * 1-5'
+    - cron: '23 9 * * 1-5'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: scan
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install "finance-datareader>=0.9.208"
+      - uses: actions/cache@v4
+        with:
+          path: scanner_data
+          key: scan-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: scan-
+      - run: python scanner.py --check
+      - run: python scanner.py --export site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
