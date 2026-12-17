@@ -1,0 +1,166 @@
+name: research
+on:
+  push:
+    paths: ['.github/workflows/research.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install "finance-datareader>=0.9.208"
+      - uses: actions/cache/restore@v4
+        with:
+          path: scanner_data
+          key: scan-none
+          restore-keys: scan-
+      - shell: python -u {0}
+        run: |
+          import sys, os, json, itertools, time
+          sys.path.insert(0, '.')
+          import numpy as np
+          import scanner as s
+          from concurrent.futures import ThreadPoolExecutor
+          H, W = 20, 20
+          def load():
+              d = json.load(open('scanner_data/cache.json', encoding='utf-8'))
+              snap = s.load_source()
+              def one(c):
+                  try:
+                      return c, s.fetch_flows(snap, c, 590)
+                  except Exception:
+                      return c, None
+              with ThreadPoolExecutor(4) as ex:
+                  fl = {c: f for c, f in ex.map(one, d['stocks']) if f}
+              return d['bars'], fl
+          bars, flows = load()
+          print('stocks', len(flows), 'of', len(bars))
+          # market regime: equal-weight index above its 20-day mean
+          g = {}
+          for b in bars.values():
+              for p, q in zip(b, b[1:]):
+                  if p[4] and q[5]:
+                      g.setdefault(q[0], []).append(min(.3, max(-.3, q[4] / p[4] - 1)))
+          days = sorted(d for d in g if len(g[d]) > 50)
+          idx = np.cumprod([1 + np.mean(g[d]) for d in days])
+          up = {d: i >= 19 and idx[i] > idx[i-19:i+1].mean() for i, d in enumerate(days)}
+          cfg = dict(s.DEFAULTS, min_pass=0, vol_ratio=1.5)
+          D, F, P, E = [], [], [], []
+          for c, f in flows.items():
+              b = bars[c]
+              ind = s.indicators(b)
+              a = np.array([x[1:5] for x in b], float)
+              for i in range(s.WARMUP, len(b) - H):
+                  if b[i][0] not in f or b[i][0] not in up or not b[i+1][5]:
+                      continue
+                  r = s.evaluate(b, ind, f, i, cfg)
+                  if not r or not r['ok'][1] or b[i+1][1] >= b[i][4] * 1.29:
+                      continue
+                  k = r['ok']
+                  D.append(b[i][0]); E.append(b[i+1][1] / b[i][4])
+                  F.append((r['n'] - k[0], r['vr'], k[2], k[3], r['chg'], up[b[i][0]]))
+                  P.append(a[i+1:i+1+H] / b[i][4])
+          o = np.argsort(D, kind='stable')
+          D = np.array(D)[o]; F = np.array(F, float)[o]; P = np.array(P)[o]; E = np.array(E)[o]
+          ud, st = np.unique(D, return_index=True)
+          n, nd = len(D), len(ud)
+          print('entries', n, 'days', nd, ud[0], ud[-1])
+          def sim(t1, t2, sl, hold):
+              left, got, fin = np.ones(n), np.zeros(n), np.zeros(n, bool)
+              for j in range(hold):
+                  op, hi, lo, cl = P[:, j].T
+                  x = ~fin & (lo <= sl)
+                  got[x] += left[x] * np.minimum(op[x], sl); left[x] = 0; fin |= x
+                  x = ~fin & (left == 1) & (hi >= t1)
+                  got[x] += .5 * np.maximum(op[x], t1); left[x] = .5
+                  x = ~fin & (left == .5) & (hi >= t2)
+                  got[x] += .5 * np.maximum(op[x], t2); left[x] = 0; fin |= x
+              got += left * P[:, hold-1, 3]
+              return (got / E - 1) * 100 - cfg['cost']
+          TP = {'5/10': (1.05, 1.1), '10/20': (1.1, 1.2), '20/40': (1.2, 1.4), 'none': (9, 9)}
+          SL = {'3': .97, '5': .95, '8': .92, '12': .88, 'none': 0}
+          HD = [3, 5, 10, 20]
+          X = list(itertools.product(TP, SL, HD))
+          R = np.stack([sim(*TP[a], SL[b], h) for a, b, h in X], 1)
+          SG = list(itertools.product([5, 6, 7], [1.5, 3], ['any', 'frgn', 'both'], [0, 1], [99, 5]))
+          def sig(m, v, w, reg, ch):
+              ok = (F[:, 0] + (F[:, 1] >= v) >= m) & (F[:, 4] <= ch)
+              if w != 'any': ok &= F[:, 3] == 1
+              if w == 'both': ok &= F[:, 2] == 1
+              return ok & (F[:, 5] == 1) if reg else ok
+          S = [np.flatnonzero(sig(*x)) for x in SG]
+          di = np.searchsorted(ud, D)
+          def daily(ix, R):
+              q = di[ix]; u, p = np.unique(q, return_index=True)
+              return u, np.add.reduceat(R[ix], p, axis=0) / np.diff(np.append(p, len(ix)))[:, None]
+          BASE = daily(np.arange(n), R)[1]
+          c1, c2 = int(nd * .5), int(nd * .75)
+          PER = {'train': (0, c1 - H), 'valid': (c1, c2 - H), 'test': (c2, nd)}
+          print({k: (ud[a], ud[b-1]) for k, (a, b) in PER.items()})
+          def stat(u, m, lo, hi):     # mean per signal day, t from 10-day blocks
+              z = (u >= lo) & (u < hi); u, m = u[z], m[z]
+              if len(u) < 8: return np.full(m.shape[1], np.nan), np.full(m.shape[1], np.nan), len(u)
+              bl = u // W; k, p = np.unique(bl, return_index=True)
+              w = np.diff(np.append(p, len(u)))[:, None]
+              mu = m.mean(0); e = np.add.reduceat(m - mu, p, axis=0)
+              se = np.sqrt((e ** 2).sum(0)) / len(u) * np.sqrt(len(k) / max(1, len(k) - 1))
+              return mu, mu / np.maximum(se, 1e-9), len(u)
+          A = {k: np.full((4, len(SG), len(X)), np.nan) for k in PER}; ND = {}
+          for i, ix in enumerate(S):
+              if not len(ix): continue
+              u, m = daily(ix, R)
+              for k, (lo, hi) in PER.items():
+                  a = stat(u, m, lo, hi); b = stat(u, m - BASE[u], lo, hi)
+                  A[k][:, i] = a[0], a[1], b[0], b[1]
+                  ND[k, i] = int(((di[ix] >= lo) & (di[ix] < hi)).sum()), a[2]
+          def name(i, j): return 'pass%d vol%s %s reg%d chg%s | tp%s sl%s h%d' % (*SG[i], *X[j])
+          def show(i, j, tag=''):
+              print(tag, name(i, j))
+              for k in PER: print('    %-5s net %+.2f t%+.1f  excess %+.2f t%+.1f  n=%d days=%d' % (k, *A[k][:, i, j], *ND.get((k, i), (0, 0))))
+          i0, j0 = SG.index((6, 1.5, 'any', 0, 99)), X.index(('10/20', '5', 10))
+          print('== CURRENT RULE'); show(i0, j0)
+          print('== ANY STOCK net by exit (train/valid/test)')
+          for j in (j0, X.index(('none', 'none', 10)), X.index(('none', 'none', 20)), X.index(('20/40', '12', 20))):
+              print('  ', X[j], ['%+.2f' % BASE[a:b, j].mean() for a, b in PER.values()])
+          big = np.array([[ND.get(('train', i), (0, 0))[0] >= 150 and ND['train', i][1] >= 40 and ND['valid', i][1] >= 15] * len(X) for i in range(len(SG))])
+          T = np.where(big, A['train'][1], -99)
+          print('== combos', big.sum(), 'of', big.size)
+          top = np.argsort(-T.ravel())[:20]
+          print('== TOP 20 by TRAIN, then later periods')
+          for q in top: show(*divmod(q, len(X)))
+          v = [A['valid'][0].ravel()[q] for q in top]; best = top[int(np.nanargmax(v))]
+          print('== CHOSEN (train top20 -> best valid)'); show(*divmod(best, len(X)), '**')
+          f = lambda k, r: A[k][r][big]
+          def rank(x): return np.argsort(np.argsort(x))
+          for r, w in ((0, 'net'), (2, 'excess')):
+              print('== %s: share>0 train/valid/test' % w, ['%.0f%%' % (100 * np.mean(f(k, r) > 0)) for k in PER], 'rank corr train-valid %.2f train-test %.2f valid-test %.2f' % tuple(np.corrcoef(rank(np.nan_to_num(f(a, r))), rank(np.nan_to_num(f(b, r))))[0, 1] for a, b in (('train', 'valid'), ('train', 'test'), ('valid', 'test'))))
+          g2 = big & (A['train'][0] > 0) & (A['valid'][0] > 0); g3 = g2 & (A['test'][0] > 0)
+          g4 = big & (A['train'][2] > 0) & (A['valid'][2] > 0); g5 = g4 & (A['test'][2] > 0)
+          print('== net>0 in train+valid', g2.sum(), 'and test', g3.sum(), '| excess>0 in train+valid', g4.sum(), 'and test', g5.sum())
+          print('== AVERAGE BY SETTING: net(train,valid,test) excess(train,valid,test)')
+          def av(t, si, xi):
+              z = [A[k][r][np.ix_(si, xi)][big[np.ix_(si, xi)]] for r in (0, 2) for k in PER]
+              print('  %-12s' % t, ' '.join('%+.2f' % np.nanmean(q) if len(q) else 'na' for q in z))
+          alls, allx = list(range(len(SG))), list(range(len(X)))
+          for d, t in enumerate(('pass', 'vol', 'who', 'regime', 'maxchg')):
+              for val in dict.fromkeys(x[d] for x in SG): av('%s %s' % (t, val), [i for i in alls if SG[i][d] == val], allx)
+          for d, t in enumerate(('tp', 'stop', 'hold')):
+              for val in dict.fromkeys(x[d] for x in X): av('%s %s' % (t, val), alls, [j for j in allx if X[j][d] == val])
+          # placebo: give the same signals to random stocks of the same day
+          rng = np.random.default_rng(1)
+          def best_t(R):
+              z = -99
+              for i, ix in enumerate(S):
+                  if big[i, 0]:
+                      u, m = daily(ix, R); z = max(z, np.nanmax(stat(u, m - BASE[u], 0, nd)[1]))
+              return z
+          real, fake = best_t(R), []
+          for _ in range(100):
+              fake.append(best_t(R[np.lexsort((rng.random(n), di))]))
+          print('== PLACEBO whole-period best excess t: real %.2f, random median %.2f, 95%% %.2f, p=%.2f' % (real, np.median(fake), np.quantile(fake, .95), np.mean(np.array(fake) >= real)))
